@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 -->
 ## [Unreleased]
 
+### Fixed
+- fixed the cloud search stage filtering a seed whose forward and backward clouds are still disjoint after the last attempt; it now searches once more, keeping every cell of a rectangle that spans the gap between the two clouds, padded by 100 cells on each side
+
 ## [0.8.0] - 2026-11-19
 
 ### Added

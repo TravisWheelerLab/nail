@@ -53,6 +53,64 @@ impl CloudSearchParams {
     }
 }
 
+/// A rectangle of DP cells that cloud search is not allowed to prune.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ForcedRect {
+    pub seq_start: usize,
+    pub prf_start: usize,
+    pub seq_end: usize,
+    pub prf_end: usize,
+}
+
+impl ForcedRect {
+    /// The smallest rectangle that holds both the last anti-diagonal of a
+    /// forward cloud and the first anti-diagonal of a backward cloud, grown
+    /// by `pad` cells on every side and clamped to the DP matrix.
+    pub fn connecting(fwd: &Cloud, bwd: &Cloud, pad: usize) -> Self {
+        let f = fwd.last();
+        let b = bwd.first();
+        let seq_lo = f.0.seq_idx.min(b.0.seq_idx);
+        let seq_hi = f.1.seq_idx.max(b.1.seq_idx);
+        let prf_lo = f.1.prf_idx.min(b.1.prf_idx);
+        let prf_hi = f.0.prf_idx.max(b.0.prf_idx);
+        Self {
+            seq_start: seq_lo.saturating_sub(pad).max(1),
+            prf_start: prf_lo.saturating_sub(pad).max(1),
+            seq_end: (seq_hi + pad).min(fwd.seq_len),
+            prf_end: (prf_hi + pad).min(fwd.prf_len),
+        }
+    }
+
+    pub fn num_cells(&self) -> usize {
+        (self.seq_end + 1 - self.seq_start) * (self.prf_end + 1 - self.prf_start)
+    }
+
+    /// The part of the rectangle that lies on anti-diagonal `ad`.
+    pub fn bound_at(&self, ad: usize) -> Option<Bound> {
+        if self.seq_start > self.seq_end || self.prf_start > self.prf_end {
+            return None;
+        }
+        if ad < self.seq_start + self.prf_start || ad > self.seq_end + self.prf_end {
+            return None;
+        }
+        let lo = self.prf_start.max(ad.saturating_sub(self.seq_end));
+        let hi = self.prf_end.min(ad - self.seq_start);
+        if lo > hi {
+            return None;
+        }
+        Some(Bound(
+            Cell {
+                prf_idx: hi,
+                seq_idx: ad - hi,
+            },
+            Cell {
+                prf_idx: lo,
+                seq_idx: ad - lo,
+            },
+        ))
+    }
+}
+
 #[derive(Default, Debug, PartialEq)]
 pub struct CloudSearchResults {
     pub max_score: Nats,
@@ -136,6 +194,22 @@ pub fn cloud_search_bwd<M>(
 where
     M: CloudMatrix,
 {
+    cloud_search_bwd_forced(prf, seq, seed, mx, params, cloud, None)
+}
+
+/// Backward cloud search that keeps every cell of `rect` in the cloud.
+pub fn cloud_search_bwd_forced<M>(
+    prf: &Profile,
+    seq: &Sequence,
+    seed: &Seed,
+    mx: &mut M,
+    params: &CloudSearchParams,
+    cloud: &mut Cloud,
+    rect: Option<ForcedRect>,
+) -> CloudSearchResults
+where
+    M: CloudMatrix,
+{
     let mut num_cells = 0usize;
     let mut max_score = -f32::INFINITY;
     let mut max_score_within = -f32::INFINITY;
@@ -168,11 +242,36 @@ where
             mx[(C, seq_idx)] + prf.special_transitions[Profile::E_IDX][Profile::SPECIAL_MOVE_IDX];
     });
 
-    for idx in (min_ad..=cell_start.idx()).rev() {
+    // a forced rectangle may reach past the seed end, so the rows after
+    // the seed end need C/E scores as well
+    let mut first_ad = cell_start.idx();
+    if let Some(r) = &rect {
+        (cell_start.seq_idx + 1..=seq.length).for_each(|seq_idx| {
+            mx[(C, seq_idx)] = (seq.length - seq_idx) as f32 * prf[BackgroundLoop(C)]
+                + prf.special_transitions[Profile::C_IDX][Profile::SPECIAL_MOVE_IDX];
+            mx[(E, seq_idx)] = mx[(C, seq_idx)]
+                + prf.special_transitions[Profile::E_IDX][Profile::SPECIAL_MOVE_IDX];
+        });
+        first_ad = first_ad.max((r.seq_end + r.prf_end).min(seq.length + prf.length));
+    }
+
+    for idx in (min_ad..=first_ad).rev() {
+        let keep = rect.and_then(|r| r.bound_at(idx));
+        // anti-diagonals past the seed end hold only forced cells
+        let before_seed = idx > cell_start.idx();
+        if before_seed && keep.is_none() {
+            continue;
+        }
+
         let co_located_bound = &cloud[Ad((idx + 3).min(seq.length + prf.length))];
         mx.reset_ad(co_located_bound);
 
         let bound = &mut cloud[Ad(idx)];
+        match (&keep, before_seed) {
+            (Some(k), true) => bound.replace_with(k),
+            (Some(k), false) => bound.merge(k),
+            _ => {}
+        }
         let mut max_score_in_ad = -f32::INFINITY;
         bound.iter().for_each(|c| {
             compute_backward_cells(prf, seq, mx, c.prf_idx, c.seq_idx);
@@ -190,8 +289,16 @@ where
             max_score_within.max_assign(max_score)
         }
 
+        if before_seed {
+            continue;
+        }
+
         if idx <= gamma_ad {
-            mx.trim_ad(bound, params.trim_thresh(max_score_in_ad, max_score));
+            let thresh = params.trim_thresh(max_score_in_ad, max_score);
+            match &keep {
+                Some(k) => mx.trim_ad_keeping(bound, thresh, k),
+                None => mx.trim_ad(bound, thresh),
+            }
 
             if bound.is_empty() {
                 break;
@@ -291,6 +398,22 @@ pub fn cloud_search_fwd<M>(
 where
     M: CloudMatrix,
 {
+    cloud_search_fwd_forced(prf, seq, seed, mx, params, cloud, None)
+}
+
+/// Forward cloud search that keeps every cell of `rect` in the cloud.
+pub fn cloud_search_fwd_forced<M>(
+    prf: &Profile,
+    seq: &Sequence,
+    seed: &Seed,
+    mx: &mut M,
+    params: &CloudSearchParams,
+    cloud: &mut Cloud,
+    rect: Option<ForcedRect>,
+) -> CloudSearchResults
+where
+    M: CloudMatrix,
+{
     let mut num_cells = 0usize;
     let mut max_score = -f32::INFINITY;
     let mut max_score_within = -f32::INFINITY;
@@ -319,11 +442,35 @@ where
             mx[(N, seq_idx)] + prf.special_transitions[Profile::N_IDX][Profile::SPECIAL_MOVE_IDX];
     });
 
-    for idx in ad_start..=max_ad {
+    // a forced rectangle may reach before the seed start, so the rows
+    // before the seed start need N/B scores as well
+    let mut first_ad = ad_start;
+    if let Some(r) = &rect {
+        (0..cell_start.seq_idx.saturating_sub(1)).for_each(|seq_idx| {
+            mx[(N, seq_idx)] = seq_idx as f32 * prf[BackgroundLoop(N)];
+            mx[(B, seq_idx)] = mx[(N, seq_idx)]
+                + prf.special_transitions[Profile::N_IDX][Profile::SPECIAL_MOVE_IDX];
+        });
+        first_ad = first_ad.min(r.seq_start + r.prf_start);
+    }
+
+    for idx in first_ad..=max_ad {
+        let keep = rect.and_then(|r| r.bound_at(idx));
+        // anti-diagonals before the seed start hold only forced cells
+        let before_seed = idx < ad_start;
+        if before_seed && keep.is_none() {
+            continue;
+        }
+
         let co_located_bound = &cloud[Ad(idx.saturating_sub(3))];
         mx.reset_ad(co_located_bound);
 
         let bound = &mut cloud[Ad(idx)];
+        match (&keep, before_seed) {
+            (Some(k), true) => bound.replace_with(k),
+            (Some(k), false) => bound.merge(k),
+            _ => {}
+        }
         let mut max_score_in_ad = -f32::INFINITY;
         bound.iter().for_each(|c| {
             compute_forward_cells(prf, seq, mx, c.prf_idx, c.seq_idx);
@@ -341,8 +488,16 @@ where
             max_score_within.max_assign(max_score)
         }
 
+        if before_seed {
+            continue;
+        }
+
         if idx >= gamma_ad {
-            mx.trim_ad(bound, params.trim_thresh(max_score_in_ad, max_score));
+            let thresh = params.trim_thresh(max_score_in_ad, max_score);
+            match &keep {
+                Some(k) => mx.trim_ad_keeping(bound, thresh, k),
+                None => mx.trim_ad(bound, thresh),
+            }
 
             if bound.is_empty() {
                 break;

@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- added struct `ForcedRect`
+- added functions `align::cloud_search_fwd_forced()`, `align::cloud_search_bwd_forced()`
+- added method `CloudMatrix::trim_ad_keeping()`
+
 ## [0.7.0] - 2026-11-19
 
 ### Added

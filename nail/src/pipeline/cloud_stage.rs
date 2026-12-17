@@ -3,13 +3,14 @@ use std::time::{Duration, Instant};
 use derive_builder::Builder;
 use libnail::{
     align::{
-        cloud_search_bwd, cloud_search_fwd, null_one_score, p_value,
+        cloud_search_bwd, cloud_search_bwd_forced, cloud_search_fwd, cloud_search_fwd_forced,
+        null_one_score, p_value,
         structs::{
             AdMatrixLinear, BackgroundState, Cloud,
             Relationship::{Disjoint, Intersecting},
             RowBounds, Seed,
         },
-        Bits, CloudSearchParams, Nats,
+        Bits, CloudSearchParams, ForcedRect, Nats,
     },
     structs::{Profile, Sequence},
 };
@@ -139,9 +140,54 @@ impl CloudSearchStage for DefaultCloudSearchStage {
             match self.fwd_cloud.anti_diagonal_relationship(&self.bwd_cloud) {
                 Disjoint(_) => {
                     if num_attempts + 1 >= self.max_attempts {
-                        return StageResult::Filtered {
-                            stats: stats.build().unwrap(),
-                        };
+                        // The clouds never met. Search once more, this time
+                        // keeping every cell of the padded rectangle that
+                        // spans the gap between them.
+                        let rect = ForcedRect::connecting(&self.fwd_cloud, &self.bwd_cloud, 100);
+                        self.mx.reuse(seq.length);
+                        self.fwd_cloud.reuse(seq.length, prf.length);
+                        self.bwd_cloud.reuse(seq.length, prf.length);
+
+                        fwd_results = Some(cloud_search_fwd_forced(
+                            prf,
+                            seq,
+                            seed,
+                            &mut self.mx,
+                            &params,
+                            &mut self.fwd_cloud,
+                            Some(rect),
+                        ));
+
+                        raw_cloud_score = Some(Nats(
+                            self.mx[(BackgroundState::C, seed.seq_end)]
+                                + prf.special_transition_score(
+                                    Profile::C_IDX,
+                                    Profile::SPECIAL_MOVE_IDX,
+                                ),
+                        ));
+
+                        self.mx.reuse(seq.length);
+
+                        bwd_results = Some(cloud_search_bwd_forced(
+                            prf,
+                            seq,
+                            seed,
+                            &mut self.mx,
+                            &params,
+                            &mut self.bwd_cloud,
+                            Some(rect),
+                        ));
+
+                        let joined = matches!(
+                            self.fwd_cloud.cloud_relationship(&self.bwd_cloud),
+                            Intersecting(_)
+                        );
+
+                        if !joined {
+                            return StageResult::Filtered {
+                                stats: stats.build().unwrap(),
+                            };
+                        }
                     }
                 }
                 Intersecting(_) => break,

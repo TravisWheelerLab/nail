@@ -376,6 +376,37 @@ pub trait CloudMatrix: NewDpMatrix {
         bound.1.prf_idx += right_trim;
         bound.1.seq_idx -= right_trim;
     }
+
+    /// Like `trim_ad`, but never trims a cell that lies inside `keep`.
+    fn trim_ad_keeping(&mut self, bound: &mut Bound, trim_thresh: f32, keep: &Bound) {
+        let kept = |c: &Cell| c.prf_idx <= keep.0.prf_idx && c.prf_idx >= keep.1.prf_idx;
+        let trim_fn = |mx: &mut Self, c: &Cell| {
+            let max = max_f32!(mx[c.m_cell()], mx[c.i_cell()], mx[c.d_cell()]);
+            if max < trim_thresh {
+                mx[c.m_cell()] = -f32::INFINITY;
+                mx[c.i_cell()] = -f32::INFINITY;
+                mx[c.d_cell()] = -f32::INFINITY;
+                true
+            } else {
+                false
+            }
+        };
+
+        let left_trim = bound
+            .iter()
+            .take_while(|c| !kept(c) && trim_fn(self, c))
+            .count();
+        bound.0.prf_idx -= left_trim;
+        bound.0.seq_idx += left_trim;
+
+        let right_trim = bound
+            .iter()
+            .rev()
+            .take_while(|c| !kept(c) && trim_fn(self, c))
+            .count();
+        bound.1.prf_idx += right_trim;
+        bound.1.seq_idx -= right_trim;
+    }
 }
 
 impl<T: NewDpMatrix> DpMatrix for T {
