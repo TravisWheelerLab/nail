@@ -184,7 +184,9 @@ impl Profile {
 
 /// Parse the value of a `GA`, `TC` or `NC` header line.
 fn parse_cutoff(keyword: &str, value: &str) -> anyhow::Result<Cutoff> {
-    let mut tokens = value.split_whitespace();
+    // Pfam ends these lines with a semicolon
+    let thresholds = value.strip_suffix(';').unwrap_or(value);
+    let mut tokens = thresholds.split_whitespace();
 
     // tokens past the second are ignored, as HMMER ignores them
     let (Some(sequence), Some(domain)) = (tokens.next(), tokens.next()) else {
@@ -379,6 +381,33 @@ mod tests {
             .replacen("GA    30.50 30.50", "GA    30.50 28.25", 1)
             .replacen("TC    30.50 30.50", "TC    30.50 29.25", 1)
             .replacen("NC    30.40 30.40", "NC    30.40 27.25", 1);
+
+        let prf = Profile::from_p7hmm(hmm.as_bytes())?;
+
+        let gathering = Cutoff {
+            sequence: Bits(30.5),
+            domain: Bits(28.25),
+        };
+        let trusted = Cutoff {
+            sequence: Bits(30.5),
+            domain: Bits(29.25),
+        };
+        let noise = Cutoff {
+            sequence: Bits(30.4),
+            domain: Bits(27.25),
+        };
+        assert_eq!(prf.gathering, Some(gathering));
+        assert_eq!(prf.trusted, Some(trusted));
+        assert_eq!(prf.noise, Some(noise));
+        Ok(())
+    }
+
+    #[test]
+    fn from_p7hmm_reads_cutoff_lines_with_a_semicolon() -> anyhow::Result<()> {
+        let hmm = query_hmm()?
+            .replacen("GA    30.50 30.50", "GA    30.50 28.25;", 1)
+            .replacen("TC    30.50 30.50", "TC    30.50 29.25;", 1)
+            .replacen("NC    30.40 30.40", "NC    30.40 27.25;", 1);
 
         let prf = Profile::from_p7hmm(hmm.as_bytes())?;
 
